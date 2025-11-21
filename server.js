@@ -1,11 +1,23 @@
 const express = require('express');
-const { db, Project, Task } = require('./database/setup');
+const bcrypt = require('bcryptjs');
+const session = require('express-session');
+
+const { db, Project, Task, User } = require('./database/setup');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
 // Middleware
 app.use(express.json());
+
+// Session middleware
+app.use(
+    session({
+        secret: 'supersecretkey',
+        resave: false,
+        saveUninitialized: false
+    })
+);
 
 // Test database connection
 async function testConnection() {
@@ -19,10 +31,99 @@ async function testConnection() {
 
 testConnection();
 
-// PROJECT ROUTES
+/* ===========================
+   AUTHENTICATION MIDDLEWARE
+   =========================== */
+function requireAuth(req, res, next) {
+    if (!req.session.userId) {
+        return res.status(401).json({ error: 'Not authenticated' });
+    }
 
-// GET /api/projects - Get all projects
-app.get('/api/projects', async (req, res) => {
+    req.user = { id: req.session.userId };
+    next();
+}
+
+/* ===========================
+        AUTH ROUTES
+   =========================== */
+
+// REGISTER USER
+app.post('/api/register', async (req, res) => {
+    try {
+        const { username, email, password } = req.body;
+
+        // Check if email already exists
+        const existingUser = await User.findOne({ where: { email } });
+
+        if (existingUser) {
+            return res.status(400).json({ error: 'Email already in use' });
+        }
+
+        // Hash password
+        const hashedPassword = await bcrypt.hash(password, 10);
+
+        // Create user
+        const newUser = await User.create({
+            username,
+            email,
+            password: hashedPassword
+        });
+
+        res.status(201).json({
+            message: 'User registered successfully',
+            userId: newUser.id
+        });
+    } catch (error) {
+        console.error('Registration error:', error);
+        res.status(500).json({ error: 'Failed to register user' });
+    }
+});
+
+// LOGIN USER
+app.post('/api/login', async (req, res) => {
+    try {
+        const { email, password } = req.body;
+
+        // Find user
+        const user = await User.findOne({ where: { email } });
+
+        if (!user) {
+            return res.status(401).json({ error: 'Invalid email or password' });
+        }
+
+        // Compare passwords
+        const isValid = await bcrypt.compare(password, user.password);
+
+        if (!isValid) {
+            return res.status(401).json({ error: 'Invalid email or password' });
+        }
+
+        // Create session
+        req.session.userId = user.id;
+
+        res.json({ message: 'Login successful' });
+    } catch (error) {
+        console.error('Login error:', error);
+        res.status(500).json({ error: 'Failed to log in' });
+    }
+});
+
+// LOGOUT USER
+app.post('/api/logout', (req, res) => {
+    req.session.destroy(err => {
+        if (err) {
+            return res.status(500).json({ error: 'Logout failed' });
+        }
+        res.json({ message: 'Logged out successfully' });
+    });
+});
+
+/* ===========================
+        PROJECT ROUTES
+   =========================== */
+
+// GET ALL PROJECTS (Protected)
+app.get('/api/projects', requireAuth, async (req, res) => {
     try {
         const projects = await Project.findAll();
         res.json(projects);
@@ -32,15 +133,15 @@ app.get('/api/projects', async (req, res) => {
     }
 });
 
-// GET /api/projects/:id - Get project by ID
+// GET project by ID
 app.get('/api/projects/:id', async (req, res) => {
     try {
         const project = await Project.findByPk(req.params.id);
-        
+
         if (!project) {
             return res.status(404).json({ error: 'Project not found' });
         }
-        
+
         res.json(project);
     } catch (error) {
         console.error('Error fetching project:', error);
@@ -48,18 +149,19 @@ app.get('/api/projects/:id', async (req, res) => {
     }
 });
 
-// POST /api/projects - Create new project
+// CREATE new project
 app.post('/api/projects', async (req, res) => {
     try {
-        const { name, description, status, dueDate } = req.body;
-        
+        const { name, description, status, dueDate, userId } = req.body;
+
         const newProject = await Project.create({
             name,
             description,
             status,
-            dueDate
+            dueDate,
+            userId
         });
-        
+
         res.status(201).json(newProject);
     } catch (error) {
         console.error('Error creating project:', error);
@@ -67,20 +169,20 @@ app.post('/api/projects', async (req, res) => {
     }
 });
 
-// PUT /api/projects/:id - Update existing project
+// UPDATE project
 app.put('/api/projects/:id', async (req, res) => {
     try {
         const { name, description, status, dueDate } = req.body;
-        
-        const [updatedRowsCount] = await Project.update(
+
+        const [updatedCount] = await Project.update(
             { name, description, status, dueDate },
             { where: { id: req.params.id } }
         );
-        
-        if (updatedRowsCount === 0) {
+
+        if (updatedCount === 0) {
             return res.status(404).json({ error: 'Project not found' });
         }
-        
+
         const updatedProject = await Project.findByPk(req.params.id);
         res.json(updatedProject);
     } catch (error) {
@@ -89,17 +191,15 @@ app.put('/api/projects/:id', async (req, res) => {
     }
 });
 
-// DELETE /api/projects/:id - Delete project
+// DELETE project
 app.delete('/api/projects/:id', async (req, res) => {
     try {
-        const deletedRowsCount = await Project.destroy({
-            where: { id: req.params.id }
-        });
-        
-        if (deletedRowsCount === 0) {
+        const deleted = await Project.destroy({ where: { id: req.params.id } });
+
+        if (!deleted) {
             return res.status(404).json({ error: 'Project not found' });
         }
-        
+
         res.json({ message: 'Project deleted successfully' });
     } catch (error) {
         console.error('Error deleting project:', error);
@@ -107,9 +207,11 @@ app.delete('/api/projects/:id', async (req, res) => {
     }
 });
 
-// TASK ROUTES
+/* ===========================
+        TASK ROUTES
+   =========================== */
 
-// GET /api/tasks - Get all tasks
+// GET all tasks
 app.get('/api/tasks', async (req, res) => {
     try {
         const tasks = await Task.findAll();
@@ -120,15 +222,15 @@ app.get('/api/tasks', async (req, res) => {
     }
 });
 
-// GET /api/tasks/:id - Get task by ID
+// GET task by ID
 app.get('/api/tasks/:id', async (req, res) => {
     try {
         const task = await Task.findByPk(req.params.id);
-        
+
         if (!task) {
             return res.status(404).json({ error: 'Task not found' });
         }
-        
+
         res.json(task);
     } catch (error) {
         console.error('Error fetching task:', error);
@@ -136,11 +238,11 @@ app.get('/api/tasks/:id', async (req, res) => {
     }
 });
 
-// POST /api/tasks - Create new task
+// CREATE task
 app.post('/api/tasks', async (req, res) => {
     try {
         const { title, description, completed, priority, dueDate, projectId } = req.body;
-        
+
         const newTask = await Task.create({
             title,
             description,
@@ -149,7 +251,7 @@ app.post('/api/tasks', async (req, res) => {
             dueDate,
             projectId
         });
-        
+
         res.status(201).json(newTask);
     } catch (error) {
         console.error('Error creating task:', error);
@@ -157,20 +259,20 @@ app.post('/api/tasks', async (req, res) => {
     }
 });
 
-// PUT /api/tasks/:id - Update existing task
+// UPDATE task
 app.put('/api/tasks/:id', async (req, res) => {
     try {
         const { title, description, completed, priority, dueDate, projectId } = req.body;
-        
-        const [updatedRowsCount] = await Task.update(
+
+        const [updatedCount] = await Task.update(
             { title, description, completed, priority, dueDate, projectId },
             { where: { id: req.params.id } }
         );
-        
-        if (updatedRowsCount === 0) {
+
+        if (updatedCount === 0) {
             return res.status(404).json({ error: 'Task not found' });
         }
-        
+
         const updatedTask = await Task.findByPk(req.params.id);
         res.json(updatedTask);
     } catch (error) {
@@ -179,17 +281,15 @@ app.put('/api/tasks/:id', async (req, res) => {
     }
 });
 
-// DELETE /api/tasks/:id - Delete task
+// DELETE task
 app.delete('/api/tasks/:id', async (req, res) => {
     try {
-        const deletedRowsCount = await Task.destroy({
-        where: { id: req.params.id }
-        });
-        
-        if (deletedRowsCount === 0) {
+        const deleted = await Task.destroy({ where: { id: req.params.id } });
+
+        if (!deleted) {
             return res.status(404).json({ error: 'Task not found' });
         }
-        
+
         res.json({ message: 'Task deleted successfully' });
     } catch (error) {
         console.error('Error deleting task:', error);
@@ -199,5 +299,5 @@ app.delete('/api/tasks/:id', async (req, res) => {
 
 // Start server
 app.listen(PORT, () => {
-    console.log(`Server running on port http://localhost:${PORT}`);
+    console.log(`Server running on http://localhost:${PORT}`);
 });
